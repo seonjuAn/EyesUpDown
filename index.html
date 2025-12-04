@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pupil Detection & Generative Art</title>
+    <style>
+        body {
+            margin: 0;
+            background-color: #080808;
+            color: #eee;
+            font-family: 'Courier New', monospace;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+
+        canvas {
+            box-shadow: 0 0 40px rgba(0, 255, 255, 0.15);
+            max-width: 100%;
+            max-height: 85vh;
+            cursor: crosshair; /* 정밀한 클릭을 유도하는 커서 */
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(0, 0, 0, 0.85);
+            padding: 20px;
+            border-radius: 8px;
+            border-left: 3px solid #00ffff;
+            backdrop-filter: blur(5px);
+            z-index: 100;
+            max-width: 300px;
+        }
+
+        h1 { font-size: 1.1rem; margin: 0 0 15px 0; color: #00ffff; letter-spacing: 1px; }
+        .info { font-size: 0.85rem; color: #bbb; line-height: 1.6; margin-bottom: 15px; }
+        .highlight { color: #fff; font-weight: bold; }
+        
+        .key-badge {
+            display: inline-block;
+            background: #222;
+            border: 1px solid #444;
+            border-radius: 4px;
+            padding: 2px 6px;
+            font-size: 0.8rem;
+            color: #0f0;
+            margin-right: 5px;
+        }
+
+        /* 파일 업로드 디자인 */
+        input[type="file"] { display: none; }
+        .upload-btn {
+            display: block;
+            width: 100%;
+            text-align: center;
+            background: linear-gradient(90deg, #004444, #002222);
+            border: 1px solid #00aaaa;
+            padding: 10px 0;
+            color: #00ffff;
+            cursor: pointer;
+            font-size: 0.9rem;
+            transition: 0.3s;
+        }
+        .upload-btn:hover { background: #006666; color: #fff; }
+
+        #detection-msg {
+            margin-top: 10px;
+            font-size: 0.8rem;
+            color: #ff0055;
+            min-height: 1.2em;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h1>Generative Eye V2</h1>
+        
+        <div class="info">
+            1. 눈 사진을 업로드하세요.<br>
+            2. <strong>동공(검은 점)</strong>을 자동 인식합니다.<br>
+            3. 위치가 안 맞으면 <span class="highlight">직접 클릭</span>하세요.
+        </div>
+        
+        <div class="info">
+            <span class="key-badge">U</span> 동공 확대 (Dilate)<br>
+            <span class="key-badge">D</span> 동공 축소 (Constrict)<br>
+            강도: <span id="power-display" style="color:#00ffff">0</span>
+        </div>
+
+        <label for="file-upload" class="upload-btn">
+            📂 이미지 업로드
+        </label>
+        <input id="file-upload" type="file" accept="image/*"/>
+        <div id="detection-msg"></div>
+    </div>
+
+    <canvas id="canvas"></canvas>
+
+<script>
+/**
+ * 설정값
+ */
+const CONFIG = {
+    gap: 3,             // 입자 해상도 (낮을수록 고화질, 2~4 권장)
+    particleSize: 2.2,  // 입자 크기
+    ease: 0.08,         // 애니메이션 반응 속도
+    detectThreshold: 40 // 어두운 색 판단 기준 (0~255, 낮을수록 더 검은색만 찾음)
+};
+
+// 전역 변수
+let canvas, ctx;
+let width, height;
+let particles = [];
+let imgDataObj = null; // 원본 이미지 데이터 보관
+
+// 상태 변수
+let targetPower = 0;    // 목표 변형 강도
+let currentPower = 0;   // 현재 강도
+let eyeCenter = { x: 0, y: 0 }; // 동공 중심 좌표
+let isDetected = false;
+
+window.onload = () => {
+    canvas = document.getElementById('canvas');
+    ctx = canvas.getContext('2d');
+    
+    // 이벤트 리스너 등록
+    document.getElementById('file-upload').addEventListener('change', handleUpload);
+    canvas.addEventListener('mousedown', handleManualCorrection);
+    window.addEventListener('keydown', handleKeyInput);
+    window.addEventListener('resize', () => { if(imgDataObj) processImage(); });
+
+    // 초기 실행 (빈 화면 또는 기본 텍스트)
+    ctx.fillStyle = "#111";
+    ctx.fillRect(0,0, canvas.width, canvas.height);
+    showMsg("이미지를 업로드해주세요.");
+};
+
+function showMsg(text) {
+    document.getElementById('detection-msg').textContent = text;
+}
+
+/**
+ * 1. 이미지 업로드 처리
+ */
+function handleUpload(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+        const img = new Image();
+        img.onload = () => {
+            imgDataObj = img;
+            processImage(); // 이미지 처리 시작
+        };
+        img.src = event.target.result;
+    };
+    reader.readAsDataURL(file);
+}
+
+/**
+ * 2. 이미지 처리 및 파티클 생성
+ */
+function processImage() {
+    if (!imgDataObj) return;
+
+    // 1) 캔버스 크기 조정 (비율 유지, 화면 90%)
+    const aspect = imgDataObj.width / imgDataObj.height;
+    let dispH = window.innerHeight * 0.9;
+    let dispW = dispH * aspect;
+
+    if (dispW > window.innerWidth * 0.9) {
+        dispW = window.innerWidth * 0.9;
+        dispH = dispW / aspect;
+    }
+
+    canvas.width = dispW;
+    canvas.height = dispH;
+    width = canvas.width;
+    height = canvas.height;
+
+    // 2) 이미지 그리기
+    ctx.drawImage(imgDataObj, 0, 0, width, height);
+
+    // 3) 픽셀 데이터 추출
+    const pixels = ctx.getImageData(0, 0, width, height);
+    
+    // 4) 동공 자동 감지 실행
+    detectPupilCenter(pixels.data, width, height);
+
+    // 5) 파티클 데이터 생성 (Gap 만큼 건너뛰며 샘플링)
+    particles = [];
+    const data = pixels.data;
+    for (let y = 0; y < height; y += CONFIG.gap) {
+        for (let x = 0; x < width; x += CONFIG.gap) {
+            const i = (y * width + x) * 4;
+            // 투명하지 않은 픽셀만
+            if (data[i + 3] > 0) {
+                particles.push({
+                    ox: x, // 원래 위치
+                    oy: y,
+                    x: x,  // 현재 위치
+                    y: y,
+                    // 색상 정보 저장
+                    r: data[i], g: data[i+1], b: data[i+2]
+                });
+            }
+        }
+    }
+
+    // 6) 애니메이션 루프 시작 (중복 방지)
+    if (!window.animationRunning) {
+        window.animationRunning = true;
+        animate();
+    }
+}
+
+/**
+ * 3. [핵심] 동공(가장 어두운 영역) 무게중심 찾기 알고리즘
+ */
+function detectPupilCenter(data, w, h) {
+    let xSum = 0;
+    let ySum = 0;
+    let count = 0;
+    let minBrightness = 255;
+
+    // 1차 패스: 가장 어두운 픽셀값 찾기
+    // 전체를 다 돌면 느리므로 gap을 둠
+    for (let i = 0; i < data.length; i += 16) { 
+        const brightness = (data[i] + data[i+1] + data[i+2]) / 3;
+        if (brightness < minBrightness) minBrightness = brightness;
+    }
+
+    // 임계값 설정 (가장 어두운 값 + 여유분)
+    // 눈동자가 아주 검지 않아도 상대적으로 어두운 부분을 찾기 위함
+    const threshold = Math.min(minBrightness + 30, 80); 
+
+    // 2차 패스: 임계값보다 어두운 픽셀들의 좌표 평균(무게중심) 계산
+    for (let y = 0; y < h; y += 4) {
+        for (let x = 0; x < w; x += 4) {
+            const i = (y * w + x) * 4;
+            const r = data[i];
+            const g = data[i+1];
+            const b = data[i+2];
+            const brightness = (r + g + b) / 3;
+
+            if (brightness <= threshold) {
+                xSum += x;
+                ySum += y;
+                count++;
+            }
+        }
+    }
+
+    if (count > 0) {
+        eyeCenter.x = xSum / count;
+        eyeCenter.y = ySum / count;
+        isDetected = true;
+        showMsg("동공 감지 완료 (자동)");
+    } else {
+        // 감지 실패 시 중앙으로 설정
+        eyeCenter.x = w / 2;
+        eyeCenter.y = h / 2;
+        isDetected = false;
+        showMsg("동공 감지 실패 (화면 중앙 설정됨)");
+    }
+}
+
+/**
+ * 4. 수동 보정 (클릭 시 중심점 이동)
+ */
+function handleManualCorrection(e) {
+    const rect = canvas.getBoundingClientRect();
+    eyeCenter.x = e.clientX - rect.left;
+    eyeCenter.y = e.clientY - rect.top;
+    
+    // 시각적 피드백
+    showMsg("중심점 수동 설정됨");
+    
+    // 클릭 효과 (파동)
+    createRipple(eyeCenter.x, eyeCenter.y);
+}
+
+// 클릭 시 파동 효과용 변수
+let ripples = [];
+function createRipple(x, y) {
+    ripples.push({x: x, y: y, size: 0, opacity: 1});
+}
+
+/**
+ * 5. 키보드 입력
+ */
+function handleKeyInput(e) {
+    const key = e.key.toLowerCase();
+    const step = 20;
+
+    if (key === 'u') {
+        // 확대 (Dilate): 홍채가 밖으로 밀려남 -> Power 증가
+        targetPower += step;
+    } else if (key === 'd') {
+        // 축소 (Constrict): 홍채가 안으로 당겨짐 -> Power 감소
+        targetPower -= step;
+    }
+
+    // 제한
+    if (targetPower > 200) targetPower = 200;
+    if (targetPower < -100) targetPower = -100;
+}
+
+/**
+ * 6. 애니메이션 & 렌더링
+ */
+function animate() {
+    // 1) 보간 (Interpolation)으로 부드러운 수치 변화
+    currentPower += (targetPower - currentPower) * CONFIG.ease;
+    document.getElementById('power-display').innerText = Math.round(currentPower);
+
+    // 2) 배경 클리어 (잔상 없이)
+    ctx.fillStyle = '#080808';
+    ctx.fillRect(0, 0, width, height);
+
+    // 3) 파티클 그리기
+    const len = particles.length;
+    // 효과 범위는 이미지 크기에 비례하게 설정 (대략 너비의 1/3)
+    const effectRadius = width * 0.35; 
+
+    for (let i = 0; i < len; i++) {
+        const p = particles[i];
+
+        // 중심점(eyeCenter)으로부터 거리 계산
+        const dx = p.ox - eyeCenter.x;
+        const dy = p.oy - eyeCenter.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        // 효과 반경 내의 픽셀만 이동
+        if (dist < effectRadius) {
+            // 중심에 가까울수록 강하게 움직임 (가우시안 분포 느낌)
+            let force = (1 - dist / effectRadius);
+            force = force * force; // 제곱하여 중심부 효과 극대화
+
+            // 변형 적용
+            // currentPower가 양수면 밖으로(확대), 음수면 안으로(축소)
+            const angle = Math.atan2(dy, dx);
+            const moveDist = force * currentPower;
+
+            p.x = p.ox + Math.cos(angle) * moveDist;
+            p.y = p.oy + Math.sin(angle) * moveDist;
+        } else {
+            // 범위 밖은 원위치 복귀
+            p.x = p.ox;
+            p.y = p.oy;
+        }
+
+        // 픽셀 그리기
+        ctx.fillStyle = `rgb(${p.r},${p.g},${p.b})`;
+        ctx.fillRect(p.x, p.y, CONFIG.particleSize, CONFIG.particleSize);
+    }
+
+    // 4) 중심점 표시 (십자선) - 디버깅 및 사용자 가이드용
+    drawCrosshair();
+
+    // 5) 리플 효과 그리기 (클릭 시)
+    drawRipples();
+
+    requestAnimationFrame(animate);
+}
+
+function drawCrosshair() {
+    ctx.strokeStyle = 'rgba(0, 255, 255, 0.4)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(eyeCenter.x - 10, eyeCenter.y);
+    ctx.lineTo(eyeCenter.x + 10, eyeCenter.y);
+    ctx.moveTo(eyeCenter.x, eyeCenter.y - 10);
+    ctx.lineTo(eyeCenter.x, eyeCenter.y + 10);
+    ctx.stroke();
+    
+    // 외곽 원
+    ctx.strokeStyle = 'rgba(0, 255, 255, 0.2)';
+    ctx.beginPath();
+    ctx.arc(eyeCenter.x, eyeCenter.y, 20, 0, Math.PI*2);
+    ctx.stroke();
+}
+
+function drawRipples() {
+    for(let i=0; i<ripples.length; i++) {
+        const r = ripples[i];
+        r.size += 2;
+        r.opacity -= 0.03;
+        
+        if(r.opacity > 0) {
+            ctx.strokeStyle = `rgba(255, 0, 80, ${r.opacity})`;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(r.x, r.y, r.size, 0, Math.PI*2);
+            ctx.stroke();
+        } else {
+            ripples.splice(i, 1);
+            i--;
+        }
+    }
+}
+</script>
+</body>
+</html>
